@@ -202,7 +202,7 @@ FIELDS = [
     # layout follows the community A100 conversion report (block37 = devida<<1,
     # block38 = devidb<<1, each id's 16th bit in bit0 of the next block, 0 for
     # both the CMP and the A100 id), so burning 0x20c2 -> 0x20b5 rewrites
-    # blocks 37/38 to 0x416a -- records 0x416A0942 and 0x416A0982. The encoding
+    # blocks 37/38 to 0x416a/0x41ea -- records 0x416A0942 and 0x41EA0982. The encoding
     # checks out against our own FF snapshots (which replay 0x4184 for these
     # blocks); the conversion itself we have not yet walked on our own card.
     # opt_in: this is an identity change that only makes sense together with an
@@ -214,7 +214,9 @@ FIELDS = [
     OptionField("pcie_devidb", "NV_FUSE_OPT_PCIE_DEVIDB",
                 2, 609, 16, "identity", "",
                 "fused device id (VF half, DEVIDA + 0x40); --a100 rewrites it "
-                "to 0x20f5, --skip pcie_devidb burns DEVIDA alone",
+                "to 0x20f5, --skip pcie_devidb burns DEVIDA alone. "
+                "Note: stock straps (DEVID_SEL=0) boot from DEVIDA alone, "
+                "so DEVIDB only matters for SR-IOV/vGPU (CiMP v2.2 schematic p.15)",
                 opt_in=True),
     OptionField("disable_gen3_speed_bit1", "NV_FUSE_OPT_DISABLE_GEN3_SPEED",
                 2, 39 * 16 + 1, 1, "pcie", "",
