@@ -7,7 +7,7 @@
 # words-only probe on a busy card; plans then need
 # `ffcalc mergeff cards/<uuid>.json rows.txt` and a rerun. Exit code is
 # nonzero while any card lacks FF rows. Run from the repo root on the card host.
-#   sudo ./scripts/ffscan.sh [--no-mig] [--a100] [collect-dir]
+#   sudo ./scripts/ffscan.sh [--no-mig] [--a100] [--column=KEYS] [collect-dir]
 # Without flags the plan is everything full capability + Gen4 needs, plus the
 # media-engine clear, the two compute rate selects and this card's own fused
 # RECONFIG bytes (all of them: the host-side unlocker only hides the last two with
@@ -42,18 +42,26 @@
 # words, and `gen` then says so and plans no record for them rather than
 # assuming 0 -- re-running this script is what makes the per-card record derivable
 # (docs/BURNING.md section 14).
+# --column=KEYS (or COLUMN=KEYS: fp64, ecc, row-remap, or all) adds the column
+# fuses, the one-bit writes into the factory rows 0..221 that no FF record can
+# reach. Highest risk in this tool: no undo bit, no RIR slot to cover a mistake,
+# no swiff rehearsal. Nothing without this flag touches those rows, and a card
+# whose snapshot does not justify a requested bit is left WITHOUT a plan and
+# named in the table; `ffcalc report cards/<uuid>.json` gives that card's reason
+# (docs/BURNING.md section 15).
 set -e
 cd "$(dirname "$0")/.."
 A100=${A100:-0}
 MIG=${MIG:-1}
 NO_MAGIC=${A100_NO_MAGICD:-0}
+COLUMN=${COLUMN:-}
 DIR=""
 for a in "$@"; do
 	case "$a" in
 	--a100) A100=1 ;;
-	--mig) MIG=1 ;;
 	--no-mig) MIG=0 ;;
 	--no-magic-d) NO_MAGIC=1 ;;
+	--column=*) COLUMN="${a#--column=}" ;;
 	# print the whole header comment, whatever length it grows to
 	-h|--help) sed -n '2,/^set -e/p' "$0" | sed '$d'; exit 0 ;;
 	-*) echo "unknown option: $a" >&2; exit 2 ;;
@@ -128,16 +136,11 @@ for dev in /sys/bus/pci/devices/*; do
 	printf '%s\t%s\t%s\n' "$bdf" "$bar0" "$uuid" >> "$DIR/bar0map.tsv"
 done
 SCAN_FLAGS=""
-# named either way, so the plan does not depend on which default the running
-# build of ffcalc has
-if [ "$MIG" = "1" ]; then
-	SCAN_FLAGS="$SCAN_FLAGS --mig"
-else
-	SCAN_FLAGS="$SCAN_FLAGS --no-mig"
-fi
+if [ "$MIG" = "0" ]; then SCAN_FLAGS="$SCAN_FLAGS --no-mig"; fi
 if [ "$A100" = "1" ]; then
 	SCAN_FLAGS="$SCAN_FLAGS --a100"
 	# the conversion report's minimum: fused id only, capability word untouched
 	if [ "$NO_MAGIC" = "1" ]; then SCAN_FLAGS="$SCAN_FLAGS --skip magic_d"; fi
 fi
+if [ -n "$COLUMN" ]; then SCAN_FLAGS="$SCAN_FLAGS --column $COLUMN"; fi
 $PY -m ffcalc scan --dir "$DIR" --outdir cards --plans plans $SCAN_FLAGS

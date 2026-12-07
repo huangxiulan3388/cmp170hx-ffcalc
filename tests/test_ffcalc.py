@@ -575,7 +575,8 @@ class TestRuntimeState(unittest.TestCase):
 
 
 class TestMediaUnlock(unittest.TestCase):
-    """`--mig`: the Chain-1 floorsweep bits on NVDEC/NVJPG/OFA.
+    """The media unlock: Chain-1 floorsweep bits on NVDEC/NVJPG/OFA, default in,
+    `--no-mig` out.
 
     The sample card is fused the way a stock CMP 170HX is (all 5 NVDEC bits
     set, both NVJPG/OFA bits set), so the record values asserted below are the
@@ -635,8 +636,8 @@ class TestMediaUnlock(unittest.TestCase):
         self.assertIn("the rest rode along in chain1 blk23", warn)
 
     def test_a100_and_mig_compose_in_one_round(self):
-        """`--a100 --mig` is the whole unlock as one plan. The two features
-        touch different chains, so neither moves the other's records, and
+        """`--a100` with the media bits is the whole unlock as one plan. The two
+        features touch different chains, so neither moves the other's records, and
         --a100 does not make the engines cost an extra row (the baseline that
         count is measured against already contains the identity rows). Chain 1
         is emitted before chain 2, which is also the order worth executing in:
@@ -774,18 +775,17 @@ class TestMediaUnlock(unittest.TestCase):
         self.assertIn("NVJPG  0/1 live now -> 1/1 after this plan", out)
 
     def test_gen_mig_cli(self):
-        """`--mig` on by default, `--no-mig` taking the three engine records back
-        out of the plan, and `--mig` spelled out still accepted."""
+        """Media bits in the default plan, `--no-mig` takes them out, the removed
+        `--mig` spelling is refused rather than ignored."""
         tmp = tempfile.mkdtemp(prefix="ffcalc-mig-")
         self.addCleanup(shutil.rmtree, tmp, True)
         path = os.path.join(tmp, "plan.json")
-        for flags in ([], ["--mig"]):
-            rc, out = quiet(["gen", SAMPLE, "-o", path] + flags)
-            self.assertEqual(rc, 0)
-            with open(path) as f:
-                obj = json.load(f)
-            self.assertIn("0x00000241", [r["record"] for r in obj["burn"]])
-            self.assertIn("row cost of the media-engine bits", out)
+        rc, out = quiet(["gen", SAMPLE, "-o", path])
+        self.assertEqual(rc, 0)
+        with open(path) as f:
+            obj = json.load(f)
+        self.assertIn("0x00000241", [r["record"] for r in obj["burn"]])
+        self.assertIn("row cost of the media-engine bits", out)
         rc, out = quiet(["gen", SAMPLE, "-o", path, "--no-mig"])
         self.assertEqual(rc, 0)
         with open(path) as f:
@@ -794,6 +794,10 @@ class TestMediaUnlock(unittest.TestCase):
         for key in ENGINE_KEYS:
             self.assertNotIn(key, obj["targets"])
         self.assertNotIn("row cost of the media-engine bits", out)
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as cm:
+                cli.main(["gen", SAMPLE, "-o", path, "--mig"])
+            self.assertEqual(cm.exception.code, 2)
 
     def test_engine_proof_words_exist_in_the_readout_map(self):
         """A proof key the probe does not read could never be satisfied, which
@@ -1268,6 +1272,62 @@ class TestIngest(unittest.TestCase):
         self.assertEqual(by_block[37]["record"], "0x416a0942")
         self.assertFalse([r for r in obj["burn"]
                           if "magic_d" in r["fields"]])
+
+    def _column_rows(self, values=None):
+        """FF-row capture in which the four factory rows read what the real dies
+        read (0x86500003 in 6/7, 0x000fdfd6 / 0xa62fdfd6 in 48/49). `values` moves
+        one of them, which is how a fleet scan is made to disagree about whether a
+        card may burn a column fuse."""
+        want = {6: 0x86500003, 7: 0x86500003, 48: 0x000fdfd6, 49: 0xa62fdfd6}
+        want.update(values or {})
+        return ["[ 1569.9] FFPROBE ffrow.%d 08200008 %08x"
+                % (r, want.get(r, 0x0fe805c1 if r == 222 else 0))
+                for r in range(512)]
+
+    def _append_rows(self, d, lines):
+        for _bdf, _uuid in UUIDS.values():
+            path = os.path.join(d, "probe_%s.txt" % ingest.sanitize(_bdf))
+            with open(path, "a") as f:
+                f.write("\n" + "\n".join(lines))
+
+    def test_scan_column_writes_the_factory_rows_into_every_plan(self):
+        """The fleet path has to carry the irreversible half or not offer it at
+        all: twenty cards scanned with --column is twenty burn orders, and a plan
+        file that quietly omitted the column entries would be burnt as if it were
+        the whole job."""
+        out = tempfile.mkdtemp(prefix="ffcalc-out-")
+        self.addCleanup(shutil.rmtree, out, True)
+        d = self._collect_dir()
+        self._append_rows(d, self._column_rows())
+        plans = os.path.join(out, "plans")
+        rc = cli.main(["scan", "--dir", d, "--outdir", os.path.join(out, "cards"),
+                       "--plans", plans, "--column", "fp64,ecc"])
+        self.assertEqual(rc, 0)
+        for _bdf, uuid in UUIDS.values():
+            with open(os.path.join(plans, uuid[4:] + ".burn.json")) as f:
+                obj = json.load(f)
+            self.assertEqual([(w["row"], w["bit"]) for w in obj["column"]],
+                             [(6, 27), (7, 27), (6, 28), (7, 28)])
+            self.assertTrue(all(w["row"] < 222 for w in obj["column"]))
+            self.assertTrue(all(r["row"] >= 222 for r in obj["burn"]))
+
+    def test_scan_column_refuses_a_card_rather_than_plan_it_smaller(self):
+        """One card of the fleet where bit 26 (the FP64 select the b27 write
+        undoes) is not fused on: the fleet scan must not decide an irreversible
+        write, and it must not hand back a plan that silently dropped it either."""
+        out = tempfile.mkdtemp(prefix="ffcalc-out-")
+        self.addCleanup(shutil.rmtree, out, True)
+        d = self._collect_dir()
+        rows = self._column_rows({6: 0x86500003 & ~(1 << 26)})   # the DP select
+        self._append_rows(d, rows)
+        plans = os.path.join(out, "plans")
+        rc = cli.main(["scan", "--dir", d, "--outdir", os.path.join(out, "cards"),
+                       "--plans", plans, "--column", "all"])
+        self.assertEqual(rc, 0)                             # the table still prints
+        self.assertFalse(os.path.isdir(plans))
+        with open(os.path.join(out, "cards",
+                               UUIDS[0xfa000000][1][4:] + ".json")) as f:
+            self.assertTrue(json.load(f))                   # the dump was saved
 
     def _merge_rows(self, out):
         rows = write_rows_file(load_dump(SAMPLE),

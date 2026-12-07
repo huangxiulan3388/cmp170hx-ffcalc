@@ -2,7 +2,7 @@ import argparse
 import os
 import sys
 
-from . import ffrows, hardrows, ingest, rir
+from . import columnfuses, ffrows, hardrows, ingest, rir
 from .analyze import OVR_FIELDS, SS_THROTTLED, analyze
 from .dump import (BadSnapshot, atomic_write_json, int_value, load_dump,
                    load_plan, update_rows)
@@ -91,6 +91,7 @@ def _print_analysis(rep):
                      % rep.get("ff_rows_state"))
     print("SKU: %s   FF rows: %s" % (rep["sku"], rows_desc))
     _print_hard(rep)
+    _print_column(rep)
     if rep["usable_fbp"] is not None:
         print("\n[Framebuffer potential]")
         print("  fbp_disable  current=0x%x  target=0x%x"
@@ -410,6 +411,49 @@ def _print_hard(rep):
         print("    %s" % hard["rir"]["text"])
 
 
+def _print_column(rep):
+    """`[Column fuses]`: the factory-row bits an FF record cannot reach."""
+    col = rep.get("column") or {}
+    print("\n[Column fuses (factory rows 0-221: factory OTP, one 0->1 per cell)]")
+    if any(t["state"] == "ready" for t in col.get("targets") or ()):
+        print("  no fallback layer: a wrong FF record is outvoted by a later "
+              "record, a wrong")
+        print("  hard-row bit by nothing (IFF cannot address a factory row, and "
+              "RIR has no free slot)")
+    if not col.get("read"):
+        print("  rows %s are not in this snapshot: eligibility unknown, not "
+              "absent -- capture the 512 physical rows (fuse macro CMD_READ) and "
+              "merge: ffcalc mergeff <card>.json ffrows.txt"
+              % ffrows.fmt_rows(col.get("missing") or []))
+    for t in col.get("targets") or []:
+        vals = t["values"] or {}
+        mark = {"burnt": "BURNED (nothing to do)",
+                "ready": "ready to burn",
+                "refused": "REFUSED",
+                "unread": "unread"}[t["state"]]
+        print("  %-15s %-33s rows %s bit %-2d delta 0x%08x  [%s]"
+              % (t["key"], t["name"], " and ".join(str(r) for r in t["rows"]),
+                 t["bit"], t["delta"], mark))
+        if vals:
+            print("    this card: %s"
+                  % "  ".join("row%d=0x%08x" % (r, vals[r]) for r in sorted(vals)))
+        print("    brings: %s" % t["why"])
+        for problem in t["problems"]:
+            print("    blocked: %s" % problem)
+        if t["state"] == "ready":
+            print("    request: ffcalc gen <dump> -o plans/<uuid>.burn.json "
+                  "--column %s   (one CMD_PROGRAM per row, no undo, no rehearsal)"
+                  % t["key"].split("_", 1)[1].replace("_", "-"))
+    for r in col.get("reserved") or []:
+        vals = r["values"] or {}
+        print("  %-15s %-33s rows %s bit %-2d %-32s [reserved]"
+              % (r["key"], r["name"], " and ".join(str(x) for x in r["rows"]),
+                 r["bit"],
+                 "  ".join("row%d=0x%08x" % (x, vals[x]) for x in sorted(vals))))
+        print("    %s%s" % (r["reason"],
+                            "  (already burnt on this card)" if r["burnt"] else ""))
+
+
 def _fmt_values(values, limit=4):
     """['a',0x840],... -> '0x840|0x840|0x2d', with a nod at which card is which."""
     seen = []
@@ -670,56 +714,43 @@ def _print_devid(rep):
 
 
 def _add_mig_flag(parser):
-    """`--mig` / `--no-mig` on every verb that plans a burn or describes one.
-
-    The media-engine floorsweep bits are ON by default now, for two reasons that
-    are both measured on our own card: the payoff is real (5x NVDEC decode,
-    NVJPG0, OFA0, and 8 SYS_PIPEs making MIG more than one 1g instance), and
-    taking those bits in the same round as the capability records costs less than
-    a later add-on round -- 1 row riding in blocks that are being rewritten
-    anyway, against 3 rows for the same bits afterwards (measured on both of our
-    cards, already unlocked). Fewer rows used is not the only saving: one round
-    is one trip into the write window, and that window is the scarce thing.
-
-    `--no-mig` is the opt-out, and `--mig` stays accepted so old scripts and
-    muscle memory keep working. Neither flag bypasses the evidence rule: without
-    the OPT_*/STATUS_OPT_* readout in the snapshot the fields are skipped with a
-    warning, because a row spent on an engine that is not on the die is the one
-    mistake here that cannot be given back.
+    """`--no-mig` on every verb that plans a burn or describes one. The media
+    bits are in the default plan; without the OPT_*/STATUS_OPT_* readout they are
+    skipped with a warning rather than burned blind.
     """
     parser.add_argument(
-        "--mig", dest="mig", action="store_true", default=True,
-        help="burn the Chain-1 floorsweep bits that hold off the media engines: "
-             "nvdec_disable (chain1 blk8[15:11]) and the NVJPG/OFA pair (blk9[2] "
-             "+ blk23[3]). ON BY DEFAULT. Those engines are physically on the die "
-             "(5x NVDEC decode of H264/HEVC/VP9/MPEG2/JPEG -- no AV1, GA100's "
-             "NVDEC predates the GA10x AV1 block; NVJPG0 JPEG decode; OFA0 optical "
-             "flow) and only these fuses hold them off, so this is an "
-             "irreversible unlock, not a settings change. With sys_pipe_disable=0 "
-             "(also in the default plan) it makes MIG usable beyond one 1g "
-             "instance. Row cost depends on this plan: burn it together with the "
-             "capability records and the bits ride in blocks that are being "
-             "rewritten anyway (1 row, blk9), while a card whose unlock is burnt "
-             "already pays one row per bit (3 rows, measured) -- gen prints the "
-             "number for this card. Requires the OPT_*/STATUS_OPT_* readout (the "
-             "map grew): a snapshot taken before it cannot prove the units are "
-             "defect-free, and those fields are then skipped with a warning "
-             "instead of burned blind")
-    parser.add_argument(
-        "--no-mig", dest="mig", action="store_false",
-        help="leave the media-engine floorsweep bits as they are fused: no "
-             "NVDEC/NVJPG/OFA rows, and MIG stays the single non-partitionable "
-             "1g instance. Everything else in the plan is unaffected")
+        "--no-mig", action="store_true",
+        help="leave the media-engine floorsweep bits as fused: no NVDEC/NVJPG/"
+             "OFA rows, MIG stays the single non-partitionable 1g instance")
 
 
-def _mig_keys(on):
-    """The floorsweep fields the media unlock burns, or () for `--no-mig`.
+def _column_keys(spec):
+    """argparse type: the `--column` grammar, refused at the command line."""
+    try:
+        return columnfuses.expand(spec)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc))
 
-    Shared by the verbs that only *describe* a plan (`report`, `scan`'s table):
-    the verbs that write one get the same set from `plan(mig=...)`, which also
-    honors --only/--skip.
-    """
-    return ENGINE_KEYS if on else ()
+
+def _add_column_flag(parser):
+    """`--column KEYS` on the verbs that write a plan."""
+    parser.add_argument("--column", metavar="KEYS", type=_column_keys,
+                        help="add the irreversible factory-row writes (column "
+                             "fuses): KEYS is a comma list of fp64 (rows 6/7 bit "
+                             "27), ecc (rows 6/7 bit 28), row-remap (rows 48/49 "
+                             "bit 5), or all. One CMD_PROGRAM per bit per row, "
+                             "derived from this snapshot and re-read from the "
+                             "card: the cells go 0->1 with no undo bit, this SKU "
+                             "reads 0 of 16 free RIR slots, and swiff cannot "
+                             "rehearse them. A target this snapshot does not "
+                             "justify refuses the whole plan; bits this tool does "
+                             "not offer are listed as reserved by `report`. "
+                             "docs/BURNING.md sec 15")
+
+
+def _mig_keys(args):
+    """The floorsweep fields the media unlock burns, or () for `--no-mig`."""
+    return () if args.no_mig else ENGINE_KEYS
 
 
 def _dispatch(argv=None):
@@ -809,6 +840,7 @@ def _dispatch(argv=None):
                         "PTOP_GFW_BOOT=0x1. *_DEFECTIVE is a hard-row mask: no "
                         "FF record can overrule it, and an 8 GB SKU card reads "
                         "0 of 16 free RIR slots, the only lever that could")
+    _add_column_flag(p)
 
     p = sub.add_parser("mergeff", help="merge an externally-read FF rows "
                        "dump (e.g. fuse macro CMD_READ) into a card dump")
@@ -830,6 +862,7 @@ def _dispatch(argv=None):
     p.add_argument("--sku", default="8gb", choices=("8gb", "10gb"))
     p.add_argument("--no-gen", action="store_true")
     p.add_argument("--skip", help="comma-separated keys to ignore in plans")
+    _add_column_flag(p)
     _add_mig_flag(p)
     p.add_argument("--a100", action="store_true",
                    help="HIGH RISK: plans rewrite the fused device id to "
@@ -851,7 +884,7 @@ def _dispatch(argv=None):
     if args.cmd == "report":
         dump = load_dump(args.dump)
         _print_analysis(analyze(dump, _parse_sets(args.set),
-                                mig_keys=_mig_keys(args.mig)))
+                                mig_keys=_mig_keys(args)))
         return 0
 
     if args.cmd == "defmap":
@@ -921,8 +954,9 @@ def _dispatch(argv=None):
         try:
             obj = plan(dump, only=only, skip=skip,
                        overrides=_parse_sets(args.set), a100=args.a100,
-                       mig=args.mig,
-                       allow_hard_floor=args.allow_hard_floor)
+                       mig=not args.no_mig,
+                       allow_hard_floor=args.allow_hard_floor,
+                       column=args.column)
         except ffrows.FFRowsNotRead as e:
             print("REFUSED: %s" % e.detail)
             print("how to fix: %s" % ffrows.GUIDANCE)
@@ -943,6 +977,19 @@ def _dispatch(argv=None):
             print("  row %-4d rec %s  chain%d blk%-3d %s -> %s  [%s]"
                   % (rec["row"], rec["record"], rec["chain"], rec["block"],
                      rec["old"], rec["new"], ",".join(rec["fields"])))
+        if obj.get("column"):
+            # printed apart from the FF records: these are the entries in the file
+            # that cannot be unburnt, corrected or rehearsed
+            print("planned %d COLUMN write(s) (factory rows, one bit per "
+                  "CMD_PROGRAM, irreversible):" % len(obj["column"]))
+            for w in obj["column"]:
+                print("  row %-4d %s bit %-2d delta 0x%08x  "
+                      "0x%08x -> 0x%08x  [%s]"
+                      % (w["row"], w["name"], w["bit"], w["delta_mask"],
+                         w["before"], w["after"], w["group"]))
+        elif args.column:
+            print("no column write to burn: every bit --column asked for is "
+                  "already set in this card's own rows")
         a = obj["analysis"]
         print("potential: %s GiB FB, %s SMs" % (a["fb_gib"], a["sm_count"]))
         hard = a.get("hard") or {}
@@ -971,6 +1018,21 @@ def _dispatch(argv=None):
             print("%-24s c%d b%-6s %-10s %-10s %s"
                   % (row["key"], row["chain"], row["bit"],
                      row["before"], row["after"], st))
+        # The column half, printed apart from the table above on purpose: those
+        # lines replay FF records, these are one-bit writes into the factory
+        # array, and no number in the table moves when they are burnt. `sim` is
+        # the verb someone checks a plan with, so it has to say what the
+        # irreversible entries actually do.
+        col = res.get("column")
+        if col:
+            print("column: %d write(s) in factory rows (%s)"
+                  % (col["writes"], ", ".join(col["groups"])))
+            for w in (burn_obj.get("column") or ()):
+                print("  row %-4d %s bit %-2d delta 0x%08x  0x%08x -> 0x%08x"
+                      % (w["row"], w["name"], w["bit"], w["delta_mask"],
+                         w["before"], w["after"]))
+            for row in sorted(col["rows_after"]):
+                print("  row %-4d ends at 0x%08x" % (row, col["rows_after"][row]))
         # Said here because this is the verb someone checks the plan with: the
         # RECONFIG rows do not move any of the numbers in the table above, they
         # move the SM count of the boot where the driver stops cancelling them.
@@ -1008,16 +1070,23 @@ def _dispatch(argv=None):
                     prev = None
                 if prev and prev.get("ff_rows"):
                     dump["ff_rows"] = prev["ff_rows"]
-            rep = analyze(dump, mig_keys=_mig_keys(args.mig))
+            rep = analyze(dump, mig_keys=_mig_keys(args))
             dpath = ingest.save_dump(args.outdir, dump)
             pinfo = "-" if args.no_gen else "SKIPPED (FF rows not read)"
             pwarns = []
             if not args.no_gen:
                 try:
-                    obj = plan(dump, a100=args.a100, mig=args.mig,
-                               skip=_key_list(args.skip))
+                    obj = plan(dump, a100=args.a100, mig=not args.no_mig,
+                               skip=_key_list(args.skip),
+                               column=args.column)
                 except ffrows.FFRowsNotRead:
                     no_ffrows.append(dpath)
+                except (hardrows.PlanRefused, columnfuses.ColumnRefused) as e:
+                    # a fleet scan is the wrong place to decide an irreversible
+                    # write, and a plan that omits the refused target is a
+                    # different burn order rather than a smaller one: the card is
+                    # reported without a plan, and `report` gives the full reason.
+                    pinfo = "NO PLAN (refused: %s)" % e
                 else:
                     if not os.path.isdir(args.plans):
                         os.makedirs(args.plans)

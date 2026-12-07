@@ -4,7 +4,7 @@
 
 [kate-land GA100 VFI 研究](https://blog.kate.land/posts/using-voltage-glitching-to-unlock-the-a100/)的离线辅助实现：只读采集、潜力分析、烧写计划生成、回放核验，以及可选的断言式烧写执行。纯 Python 标准库，采集端附加一个自卸载的内核探测模块；与 cmpunlocker 无代码依赖。
 
-> **熔丝烧写物理不可逆，错误目标值最坏导致整卡报废。** 计划、核验与烧写的每一道断言都必须真实成立；数据须交叉核对（`verify` / `sim` / 外部读行工具 / 另一张已知好卡），任一不符即停止。烧写执行的风险由操作者承担。
+> **免责声明**：熔丝烧写物理不可逆，错误目标值最坏导致整卡报废，本项目不对结果负责——**操作责任人永远是你自己**，不是这份工具，也不是替你查数据的 AI。每一道断言都要真实成立，每个数值都要反复核查并交叉核对（`verify` / `sim` / 外部读行工具 / 另一张已知好卡），任一不符即停止；**硬行记录（0..221，`--column` 写的那几枚位）尤其要人机各查一遍**：那里没有回退路径，一处读错就是永久后果。
 
 > **核心与存储堆严格遵守出厂屏蔽值**：`*_disable` 只许在 `*_defective` 之上加，不许往下清。开出厂标为坏的模块得不到算力与显存，实测得到的是 GSP 起不来，外加熔丝宏停在半完成状态（`docs/BURNING.md` §13）。
 
@@ -17,9 +17,9 @@
 
 | 命令 | 作用 |
 |---|---|
-| `scan --dir collected [--outdir cards --plans plans] [--no-mig] [--a100]` | 全表潜力分析 + 按 UUID 保存 dump 与计划；FF 行未知时不出计划（rc=1） |
-| `report dump.json` | 单卡分析：硬行天花板、潜力、媒体引擎/MIG、运行时状态、熔丝身份 |
-| `gen dump.json -o plan.json [--ffrows ffrows.txt] [--no-mig] [--a100] [--only …] [--skip …] [--set k=v]` | 生成 FF 烧写记录（自动 16-bit 块合并）；FF 记录未读时拒绝出计划（rc=2，不写文件） |
+| `scan --dir collected [--outdir cards --plans plans] [--no-mig] [--a100] [--column 键]` | 全表潜力分析 + 按 UUID 保存 dump 与计划；FF 行未知时不出计划（rc=1）；带 `--column` 时某张卡被资格判定拒绝则整张卡不出计划（不是出一份少了这几条的计划） |
+| `report dump.json` | 单卡分析：硬行天花板、潜力、媒体引擎/MIG、运行时状态、熔丝身份、列熔丝三枚位的资格与读数、四枚保留位及理由 |
+| `gen dump.json -o plan.json [--ffrows ffrows.txt] [--no-mig] [--a100] [--only …] [--skip …] [--set k=v] [--column 键]` | 生成 FF 烧写记录（自动 16-bit 块合并）；FF 记录未读时拒绝出计划（rc=2，不写文件）；`--column fp64,ecc,row-remap` 另加不可回退的硬行写入（见「列熔丝」） |
 | `sim dump.json plan.json [--ffrows ffrows.txt]` | 逐字段回放核对 |
 | `verify <plan> --dir collected [--ffrows ffrows.txt] \| --dump dump.json` | UUID / fingerprint / 回放 核验 |
 | `mergeff dump.json ffrows.txt` | 合并外部读出的 FF 行并报告覆盖是否完整 |
@@ -39,11 +39,11 @@
 |---|---|---|---|
 | 默认 | `fbp/fbio/fbpa/gpc/tpc/pes/rop_l2/nvlink/sys_pipe` + PCIe Gen3/4 + 三个媒体引擎 floorsweep 位段 + `rate_select` + `tpc_reconfig` | 80 GiB + 全 SM + NVLink + Gen4 + 5 × NVDEC / NVJPG0 / OFA0 + MIG `8g/4g/2g/1g`，计算块速率档与 RECONFIG 抵消都不再依赖主机侧那次易失写入，卡仍为 `CMP 170HX`（"全 SM"的含义与三块 die 的实测余量见下文"硬行与 RIR"） | 获得全功能 |
 | `--no-mig` | 从默认里去掉媒体引擎那三位 | 媒体引擎保持出厂关闭，MIG 仍是单一 `1g`；其余照旧 | — |
-| `--mig` | 与默认完全相同（把三位显式写出来而已） | 同默认 | 老脚本与手写命令行仍可给 |
 | `--skip rate_select` / `--skip tpc_reconfig` | 从默认里去掉速率那两条 / RECONFIG 那一族 | 卡今天的速度不变、SM 数也不变，因为主机侧每启动写的那两个覆盖还在；但这份依赖继续存在——没有解锁程序的启动，或门槛不匹配的 devId，就回到 1/32 算力 / 少几颗 SM（`docs/BURNING.md` §8、§14） | — |
 | `--a100` | 默认范围 + 熔丝 device id 两半 + `MAGIC_BITS_D` 整字 | 卡自称 A100；身份之外什么都不额外带。 | 一次侵入式 vBIOS 刷写；平台需 128 GB MMIO 窗口（BAR1 大小是一组离散档位；平台支持 BAR1 协商时可下降到平台支持的最大值，主机也支持协商时还可更小）；POST 失败只能离线刷 SPI； |
+| `--column fp64,ecc,row-remap`（或 `all`） | 默认范围之外、FF 池够不到的三枚出厂硬行位：行 6/7 bit27（FP64 的 DP undo）、行 6/7 bit28（`OPT_ECC_EN`）、行 48/49 bit5（`OPT_ROW_REMAPPER_EN`） | 那三件事只有这一条路：`ss_dp` 的节流位、DRAM 侧带 ECC、硬件行重映射器（后两枚还要 InfoROM 的 EEN/ECC/RRL 才在 `nvidia-smi` 里现形） | **不可回退**：无反向位、该 SKU 的 RIR 16 槽全满、`burntool swiff` 不能彩排；默认计划完全不碰 0..221，全靠这个参数 opt-in |
 
-媒体引擎三位现在是默认的一部分（`--mig` 只是把它显式写出来，`--no-mig` 才退出）。改默认的理由只有两条，且都是本机量出来的：收益已验证（5 路 NVDEC 硬件解码、NVJPG0、OFA0、MIG 多实例），而代价在同一轮里更便宜——与能力记录同轮时这些位搭在正被重写的块里，通常只多 1 行，事后再补是 3 行（两张已解锁卡实测），少一轮也就少一次进出写窗口。
+媒体引擎三位在默认范围里，`--no-mig` 退出。默认带它们的原因只有两条，都是本机量出来的：收益已验证（5 路 NVDEC 硬件解码、NVJPG0、OFA0、MIG 多实例），代价在同一轮里更便宜——与能力记录同轮时这些位搭在正被重写的块里，通常只多 1 行，事后再补是 3 行（两张已解锁卡实测）。
 
 八个计算块速率档与 per-GPC RECONFIG 也在默认范围里，理由与媒体引擎不同：它们不是新增能力，而是同一件事的另一半——主机侧解锁程序每启动写 `feat_ovr_sm_spd_0/1` 与 `SM_RECONFIG_OVR` 来盖住这两处 fused 状态，而那两步的前提是 PCI device id 读到 `0x20C2`/`0x2082`。也就是说这张卡今天能跑满速、能满 SM，是主机侧解锁程序每启动改写这些熔丝状态；记录烧下去得到的是"不再依赖那一步"这个状态本身，与是否换身份无关（`docs/BURNING.md` §8、§14）。
 
@@ -58,6 +58,7 @@ git clone <repo> && cd ffcalc
 sudo bash scripts/ffscan.sh              # 默认范围（含媒体引擎解锁）
 sudo bash scripts/ffscan.sh --no-mig     # 媒体引擎保持出厂关闭
 sudo bash scripts/ffscan.sh --a100       # 追加身份改写（--no-magic-d 只改 devid）
+sudo bash scripts/ffscan.sh --column=all # 追加三枚列熔丝（不可回退，见「列熔丝」）
 ```
 
 脚本构建 `ffprobe.ko`，对每张 CMP 170HX（device `0x20c2`；已改写身份的为 `0x20b5`，两种都识别）读取 130 个寄存器，并按 `CMD_READ` 读出全部 512 物理熔丝行（只写 `FUSEADDR`/`FUSECTRL`；控制器非 IDLE 则中止并如实报 partial），随后关联 UUID 并出表。读表 2026-12-03 起含 per-GPC 的 `RECONFIG(0x820788+gpc*4)` / `RECONFIG_OVR(0x820a40+gpc*4)` / `0x820838+gpc*4` 三族（`docs/BURNING.md` §14）；这之前采的快照没有那三族读数，工具对它们一律报"未读"而不是按 0 处理，重采之后才会出 RECONFIG 的判定与记录：
@@ -91,7 +92,17 @@ GPU-38bbb4b3-…-0cce33417b95              0000:05:00.0  80->80 GiB    124 fc497
 | `old` → `new` | 该 16-bit 块由真实 FF 快照回放出的当前值 → 烧后有效值；相邻字段的块合并为一条记录 |
 | `fields` | 该记录在该块内真正改动了哪些 option word 的位，即烧它的理由 |
 
-顶层另有 `uuid` / `fingerprint`（计划身份）、`targets`（各 option word 目标值）、`analysis`（FB/SM 潜力、`analysis.media` 媒体引擎与 MIG——默认计划就带，`--no-mig` 时其中 `planned` 为假——`analysis.hard` 硬行天花板，以及 `analysis.reconfig` 那条 TPC 等式的四项与派生记录：本计划带这几条时它按本计划实际带的记录收窄，记录值与 `burn` 一致；一条不带时给的是本卡能论证的完整读表，§14）、`warnings`。
+`--column` 过的计划另有 `column` 段，一条一次 `CMD_PROGRAM`（同一行多个位就是多条，按 `before`/`after` 串成链）：
+
+```json
+"column": [ { "group": "col_fp64", "name": "OPT_SM_SPEED_SELECT_DP_CONTROL",
+              "row": 6, "bit": 27, "delta_mask": 134217728,
+              "before": 2253389827, "after": 2387607555 } ]
+```
+
+`row` 在 0..221（出厂区），与上面那张表里的 FF 行号是两个地址空间，互不重叠；数值字段（`row`/`bit`/`delta_mask`/`before`/`after`）落盘为整数，`report` 与 `burntool` 按 `0x%08x` 显示；手写成 `"0x08000000"` 也照收，与快照同一条值文法。这一半是不可回退的，判据、门槛与不做项见「列熔丝」。
+
+顶层另有 `uuid` / `fingerprint`（计划身份）、`targets`（各 option word 目标值）、`analysis`（FB/SM 潜力、`analysis.media` 媒体引擎与 MIG——默认计划就带，`--no-mig` 时其中 `planned` 为假——`analysis.hard` 硬行天花板，以及 `analysis.reconfig` 那条 TPC 等式的四项与派生记录：本计划带这几条时它按本计划实际带的记录收窄，记录值与 `burn` 一致；一条不带时给的是本卡能论证的完整读表，§14）、`warnings`，以及 `--column` 过的计划才有的 `column`：每条 `{group, name, row, bit, delta_mask, before, after}`，一行一位一条 `CMD_PROGRAM`，同一行的多条按 `before`→`after` 串成链（`burn` 现场重读时只允许读到链上的值）。这一段的行号是 0..221 的出厂行，与 `burn` 段的 222..487 是两个地址空间。
 
 `cards/<uuid>.json` 是完整快照，计划由它推出：
 
@@ -124,7 +135,9 @@ python3 -m ffcalc.burntool burn   plans/<uuid>.burn.json --dump cards/<uuid>.jso
     --bdf 0000:05:00.0                  # 再上全量
 ```
 
-卡必须处于烧写窗口（`docs/BURNING.md` §4）。执行顺序与断言见 §5；控制器锁死的处置见 §7。可用 `burntool swiff` 先在 IFF 窗口里预演同一份计划，冷启动撤销，不消耗熔丝（§6）。
+卡必须处于烧写窗口（`docs/BURNING.md` §4）。执行顺序与断言见 §5；控制器锁死的处置见 §7。可用 `burntool swiff` 先在 IFF 窗口里预演同一份计划，冷启动撤销，不消耗熔丝（§6）——但带 `--column` 的那一半预演不了：IFF 记录寻的是 FF 池，不寻行 6。
+
+带列熔丝写入的计划按三段执行：FF 能力记录 → 列熔丝写入 → 身份记录压轴（`docs/BURNING.md` §15）。`YES` 提示会点名有几条 column 写入、落在哪几行；`--rows` 同时用于两类行，但不许把冗余对拆开。烧完的判据是不跑解锁程序的冷启动，日志结尾把这几条打印出来。
 
 ### 5. 冷启动闭环
 
@@ -149,6 +162,27 @@ FF 记录决定资源集合（可用 FBP/GPC/TPC/PES/ROP-L2、NVLink、SYS_PIPE�
 - **SM 侧现状（三块 die 实测）**：FF 记录能改的只有 `DISABLE & ~DEFECTIVE` 这一集合，三块 die 上它现在都是 0，也就是熔丝允许的 SM 上限已被现有记录全部放开（`GPU-38bbb4b3…` 124、`GPU-85b20be7…` 108；被 `gpc_defective`/`tpc_gpcN_defective` 挡住的部分改不动）。`GPU-b6b9f653…` 熔丝允许 124，实际可用 116：差的 8 颗是运行时寄存器（`0x820838+gpc*4` 一族）加的 disable，与熔丝无关，烧 FF 改变不了（`docs/BURNING.md` §12）。以上是"仍为 CMP 170HX、主机侧解锁程序在跑"这个前提下成立的说法：那条等式的第四项 `RECONFIG` 住在 chain1 `blk24..28`，本台架三块 die 出厂就把其中几字节烧成了 1，只是每次启动被主机侧写的 `OVR=0xff` 抵消着；任何没有那一步的启动（没跑解锁程序，或 devId 不在门槛内）这些位就从"被抵消"变成"生效"，所以默认计划就按卡自己的读数派生清它们的记录——换身份只是给这件事定了个日期（`docs/BURNING.md` §14）。
 - **目标值清掉 defective 块的 disable 位不再出计划，而是 `REFUSED`（rc=2）**，`--allow-hard-floor` 显式放行。放行后的实测后果：`STATUS_OPT_FBP` 会跟随 `OPT_DISABLE`（影子寄存器不等于硅片还在），容量仍是硬天花板，且该卡 GSP-RM 起不来（`PTOP_GFW_BOOT=0x1`、`gsp_riscv_status=0`）。同一实验的完整往返（宏停在半完成、`CMD_SENSE` 每次必停、靠恰好可用的低一档 vBIOS 才拿回窗口、烧 5 条回退）见 `docs/BURNING.md` §13。潜力一律按 `target | defective` 折算（FB 与 SM 两侧都是），所以 `--set fbp_disable=0x0` 在 10 个可用 2 个标为缺陷的卡上报 80 GiB，不再报 96 GiB。
 - **RIR 是唯一能盖住硬行的机制**：8 行 × 每行两条 16-bit 记录 = 16 槽，`rec = (abs_bit << 2) | (value << 1) | 1`，`abs_bit = 行*32 + 位`；记录把主阵列该位的**读数**替换成 value，双向都可以（把已烧成 1 的位读成 0 也行）。`rir` 命令只做纯解码。本 bench 的 8 GB SKU 卡由外部工具读出为 rows 0–6 全 `0xffffffff`、row7 `0xffff0923` ⇒ 16 槽全部耗尽（`0x0923` = 出厂在 `row18:bit8` 强制 1 的记录，与该卡 row18/row19 仅差 bit8 互为印证）。一个硬行位一条记录 ⇒ 这张卡的 64 GiB 天花板没有任何可写入口，与"我们不打算碰 RIR"是两条独立的理由。10 GB SKU 的槽位读数外部报告为全空，本 bench 未读过，故只按"可能但未证"记录。
+
+## 列熔丝（`--column`：FF 记录够不到的三枚硬行位）
+
+> **硬行是什么，风险在哪**：0..221 是出厂 OTP，`FUSEADDR` 按行号直接寻址，FF 记录与 IFF 彩排都够不到。一个 cell 只能 0→1 一次：FF 记录写错了能在同链后面追加一条改掉，硬行没有“后面”，能替换硬行读数的只有 RIR，而本 SKU 16 槽全满——这里没有兜底层。主机侧解锁每次开机重写寄存器，那是绕过不是纠正，冷启动即失效、且按 device id 设门槛。这六条写入的后果是永久的：前置条件与判据逐条确认后才能 `YES`。
+
+`fp64` / `ecc` / `row-remap` 三枚位不在 FF 池里，而在 `FUSEADDR` 直接寻址的出厂行 0..221，FF 记录的 `(chain, block)` 编码落不到那里，RIR 在本 bench 的卡上又全满（上一节）：
+
+| 键 | 熔丝名 | 行/位 | 能带来什么 | 资格（不满足则整份计划 `REFUSED`） |
+|---|---|---|---|---|
+| `fp64` | `OPT_SM_SPEED_SELECT_DP_CONTROL` | 6/7 bit27 | 取消 FP64 的 DP 速率档：§8 那两条速率记录烧完之后唯一还活着的节流位 | 同一对两行的 bit26 必须已烧（没有"选择"就没什么可 undo） |
+| `ecc` | `OPT_ECC_EN` | 6/7 bit28 | DRAM 侧带 ECC（容量不变，仍 81920 MiB） | 同一对两行的 bit29 (`OPT_ECC_EN_CONTROL`) 必须为 0：置 1 即 ECC 永久锁关，再烧 bit28 也没有收益 |
+| `row-remap` | `OPT_ROW_REMAPPER_EN` | 48/49 bit5 | 硬件行重映射器（每 bank 8 备用行，Xid 63 自愈） | 两行该位都为 0 且成对对称；值要 InfoROM 的 RRL 表才成为 `nvidia-smi` 里的读数 |
+
+- **默认完全不碰**，只有 `gen --column` / `scan --column` 写进计划。资格不满足的位不出计划，整份 `REFUSED`，`report` 的 `[Column fuses]` 段给出本卡读数与理由。本 bench 五张快照的起点一致：6/7 = `0x86500003`、48/49 = `0x000fdfd6` / `0xa62fdfd6`，六条写入资格全部通过。
+- **一次一位、逐行派生**。`FUSEWDATA` 只写 delta：写前整字必须等于 `before`，写后必须等于 `before|delta`。多位并进一次写入（教程的 `0x18040000`）被拒；行 48/49 在 `hardrows.COPY_MISMATCH_ROWS` 里，delta 从本行自身派生，禁止互抄。
+- **两道门**：`columnfuses.py` 判能不能写（资格、白名单、成对对称、delta 自洽），`ffmacro.program_column_row()` 判怎么写（窗口、单 bit、行 0..221、写前写后各查一次窗口、回读断言）。两张拒绝表故意重复，由测试保证一致。
+- **不确定的位不出计划，列为保留**（`report` 与 `--column` 的报错都列明理由）：`col_opengl`（6/7 bit18，无头卡无可测收益，实验室标为 Community/Contested）、`col_vgpu`（22/23 bit19，落在 `*_DEFECTIVE` 位段 16..47）、`col_ttu`（2/3 bit21，收益未验证）、`OPT_ECC_EN_CONTROL`（6/7 bit29，只读，写下去熔丝级 ECC 就再也拿不到）、`OPT_OPENGL_EN_CONTROL`（6/7 bit19，同理只读）。16..47 整段禁写：那是 `*_DEFECTIVE` 位段（`defmap` 定到 row26 的 fbp、row34..36 的 pes，写下去的后果见 `docs/BURNING.md` §13）。可烧的硬行位社区只列了这 6 枚（3 供 + 3 保留，出处：`cmp170hx-8gb-vfi-tools` 的 `docs/FUSES.md` 与 `ffcheck.COLUMN_ALLOWLIST`）。0..221 其余是控制字、缺陷掩码、身份与出厂数据，没有能力可得。
+- **顺序**：FF 能力记录 → 列熔丝 → 身份记录压轴。列熔丝被中止时卡必须仍答 `0x20C2`/`0x2082`，那是主机侧解锁器的门槛。
+- **没有彩排**：IFF 记录寻 FF 池，不寻行 6；`--rows` 不许拆开冗余对。
+- **判据是不跑解锁程序的冷启动**：`ss_dp == 0x0` 且 `feat_readout_1 & 0x40 == 0x0`；`opt_ecc_en == 0x1` 且 `ecc_ctrl == 0x41`；`nvidia-smi -q -d ECC` 的 `Remapped Rows` 脱离 `N/A`。
+- **状态**：本仓库三枚都未烧过，ECC 与重映射的外部佐证出自他家硅片，且必要而不充分——还需 devid 改写、签名 A100 80GB PCIe vBIOS 与 InfoROM 的 EEN/ECC/RRL graft（顺序见 `docs/BURNING.md` §12/§15）。
 
 ## 媒体引擎与 MIG（默认解锁，`--no-mig` 跳过）
 
@@ -204,6 +238,9 @@ FF 记录决定资源集合（可用 FBP/GPC/TPC/PES/ROP-L2、NVLink、SYS_PIPE�
 | `REFUSED: ff_rows is empty / covers only …`（gen） | 2 | FF 快照不全，未写出计划；走「FF 行读取不可用时的处置」 |
 | `REFUSED: … clears FBP … that fbp_defective marks dead …`（gen） | 2 | 目标值低于硬行天花板：硬行位 FF 记录够不到，影子寄存器会跟着目标变、显存不会在。确认要做该实验则 `--allow-hard-floor`；放行后的实测后果见 `docs/BURNING.md` §13 |
 | `REFUSED: this burn leaves the four FB disable words marking different FBP sets …`（gen） | 2 | 该计划只动四个 FB word 中的一个：分区被点亮而它的 FB fabric 仍关着，是走不通的几何（`fbp_disable` 每 FBP 一位，另三个每 FBP 两位，同一个集合的两种写法）。消息直接给出四条 `--set`；快照本来就自相矛盾时只警告不拒绝，因为那不是本轮的错 |
+| `REFUSED: col_… refused: …`（gen / scan `--column`） | 2 | 被请求的列熔丝在本快照上不合格，或快照不带出厂行：整份计划不写出。`report` 逐枚位给出理由（`docs/BURNING.md` §15） |
+| `error: argument --column: column fuse … is reserved, not offered` / `unknown column fuse …` | 2 | 请求的是被列为保留的位或不认识的键；`report` 列出全部保留位与本卡读数 |
+| burntool `REFUSED: column write N (row R): …` / `column row R reads …` | 1 | 计划的列熔丝那一半不可执行（被手改、链不闭合、卡上读数与快照不符）；卡未被写入 |
 | `FAIL: no snapshot in this run carries factory rows …`（defmap） | 2 | 传进来的快照只有 option words（`FFROWS=0` 的忙卡读数就是这种），没有出厂行就没有判别力；带行的快照或 `mergeff` 补行后重跑 |
 | `FAIL: line N …`（rir） | 2 | RIR 读数解析不了（不是 8 行的行读数、一行两个值、行数超出）；槽位数是有分量的结论，宁可拒绝也不半读 |
 | `SKIPPED (FF rows not read)`（scan 表格） | 1 | 同上，dump 已保存，补行后重跑 |

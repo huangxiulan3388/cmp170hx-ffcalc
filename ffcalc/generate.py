@@ -1,4 +1,4 @@
-from . import ffrecord, ffrows, hardrows, reconfig
+from . import columnfuses, ffrecord, ffrows, hardrows, reconfig
 from .analyze import analyze, replay_blocks, used_ff_rows
 from .optionmap import (A100_DEVID, A100_DEVID_B, A100_KEYS, A100_MAGIC_D,
                         A100_TARGETS, BY_KEY, CMP_DEVID,
@@ -59,8 +59,9 @@ A100_ID_WARNINGS = (
     "OPT_ECC_EN is fused 0 and the bit lives in a hard row). None of this is "
     "reversed by the vBIOS flash. Two of these items are payable by an FF record "
     "and which of them THIS plan pays is the next warning; the rest is not "
-    "reachable from an FF record: either widen the unlocker's id gate to the new "
-    "id or accept an A100 with throttled FP64 and no ECC"
+    "reachable from an FF record: widen the unlocker's id gate to the new id, "
+    "accept an A100 with throttled FP64 and no ECC, or burn the column fuses for "
+    "them (`--column fp64,ecc`, see ffcalc/columnfuses.py)"
     % (CMP_DEVID, 0x2082, A100_DEVID),
 )
 
@@ -101,6 +102,76 @@ A100_MAGIC_WARNING = (
     "A100: check it against one (BAR0 0x820520) first, or --skip magic_d to "
     "burn only what the report actually did"
 )
+
+# Column fuses: the plan has to say what the irreversible half costs, from its own
+# derived entries rather than from a hex number copied out of a report.
+COLUMN_UNDO_WARNING = (
+    "column fuses (%s): %d irreversible single-bit write(s) into factory rows %s. "
+    "A wrong FF record is outvoted by a later record; a hard row has no "
+    "later: these cells go 0->1 with no undo bit, the RIR route that could "
+    "have covered a mistake reads 0 of 16 slots free, and `burntool swiff` "
+    "cannot rehearse them "
+    "(an IFF record addresses the FF pool, not row 6). Check every before-value "
+    "against this card's snapshot before typing YES"
+)
+
+COLUMN_ORDER_WARNING = (
+    "column fuses: burntool enforces the order -- FF capability records first, "
+    "column writes second, the device-id rows last. If a column write has to be "
+    "stopped, the card is still answering 0x%04x and the host-side unlocker still "
+    "works on it" % (CMP_DEVID,)
+)
+
+COLUMN_ECC_PRECONDITION = (
+    "column fuses col_ecc/col_row_remap: the fuse is necessary, not sufficient. "
+    "They become what nvidia-smi reports only with the devid rewrite, a signed "
+    "A100 80GB PCIe vBIOS and an InfoROM carrying the IMG/EEN/ECC/RRL grafts, in "
+    "that order. Both cards here read 'Remapped Rows: N/A' for want of the RRL "
+    "table; plan the SPI work into the same session"
+)
+
+#: said when the plan moves the id and leaves the fuse off: the volatile write that
+#: hides the gap is gated on the id it is about to change
+COLUMN_ID_DEBT = (
+    "column fuses: this plan rewrites the device id and carries no %s write. The "
+    "volatile stand-in (ECC_CTRL=0x41, feat_ovr_* words) is gated on the PCI id "
+    "being 0x%04x/0x%04x, so from the first cold boot as 0x%04x there is neither "
+    "the fuse nor the override and the card keeps a throttled FP64%s. Add them this "
+    "round (--column fp64,ecc,row-remap) or widen the unlocker's id gate"
+)
+
+def _column_warnings(groups, writes, skipped, ids_in_plan):
+    """The irreversible half of a plan, said out loud from its own entries.
+
+    The id debt is said even when nothing was asked for: a plan that moves the id
+    without these bits gives up FP64 and ECC, and the omission is the news.
+    """
+    out = []
+    if not writes and not skipped and not ids_in_plan:
+        return out
+    if writes:
+        rows = sorted(set(w["row"] for w in writes))
+        out.append(COLUMN_UNDO_WARNING % (", ".join(groups), len(writes),
+                                          ", ".join(str(r) for r in rows)))
+        out.append(COLUMN_ORDER_WARNING)
+    for msg in skipped:
+        out.append("column fuses: %s" % msg)
+    if any(g in groups for g in ("col_ecc", "col_row_remap")):
+        out.append(COLUMN_ECC_PRECONDITION)
+    for group in groups:
+        note = columnfuses.EVIDENCE.get(group)
+        if note:
+            out.append("column fuses %s: %s" % (group, note))
+    for note in columnfuses.readback_notes(groups):
+        out.append("column fuses judgement (cold boot, no unlocker running): %s"
+                   % note)
+    if ids_in_plan:
+        owed = [g for g in ("col_fp64", "col_ecc") if g not in groups]
+        if owed:
+            out.append(COLUMN_ID_DEBT
+                       % (" / ".join(owed), CMP_DEVID, 0x2082, A100_DEVID,
+                          "" if "col_ecc" not in owed else " and no ECC"))
+    return out
 
 # The two records that clear the compute rate selects are in the default plan (see
 # the note on the field), so the plan says what they cover and what they do not.
@@ -215,13 +286,21 @@ RECONFIG_ID_WARNING = (
 
 
 def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
-         allow_hard_floor=False):
+         allow_hard_floor=False, column=()):
     """The burn order for one snapshot: records, targets, analysis, warnings.
 
     This dict is what `gen` writes and `burntool burn` reads, so everything the
     decision needs is inside it: the RECONFIG view narrowed to these records, the
     row cost of each one, and `incomplete` -- the families this snapshot could not
     be asked about, which no offline check of the records that ARE here can show.
+
+    `column` is the opt-in list of hard-row enables to burn (see
+    :mod:`ffcalc.columnfuses`: ``col_fp64``, ``col_ecc``, ``col_row_remap``). It is
+    a separate axis from `only`/`skip`, which address FF fields: an FF record
+    cannot reach rows 0..221, so no FF-key selection includes or excludes them.
+    A refused target raises :class:`columnfuses.ColumnRefused` out of here, so
+    `gen` writes no file at all rather than a plan whose irreversible half is
+    missing.
     """
     # Without a complete FF-row snapshot we cannot know which rows are
     # occupied or what the current block values are; refuse rather than
@@ -381,6 +460,17 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
                 "fields": why,
             })
             next_row += 1
+
+    # ---- the column half: one-bit deltas in the factory rows, if asked for ----
+    # Every before-value is the row as this card reads it; a target whose
+    # precondition fails raises, so `gen` writes no file rather than a burn order
+    # with its irreversible half missing.
+    col_keys = columnfuses.expand(column)
+    col_writes, col_skipped = columnfuses.planned_writes(dump, col_keys)
+    col_groups = []
+    for w in col_writes:
+        if w["group"] not in col_groups:
+            col_groups.append(w["group"])
 
     # Say what the identity rows in this plan actually do -- a plan file is a
     # burn order, and whoever executes it must not have to know the history.
@@ -640,12 +730,21 @@ def plan(dump, only=None, skip=(), overrides=None, a100=False, mig=True,
             "regenerate, or say the gap is intended with `burntool burn "
             "--allow-incomplete`" % reconfig_full["reason"])
 
+    # The column warnings come last: they name the irreversible writes, and an
+    # operator scanning a plan for the dangerous part should meet them after the
+    # row-by-row reasoning above, not before it.
+    warnings.extend(_column_warnings(col_groups, col_writes, col_skipped,
+                                     ids_in_plan))
+
     return {
         "sku": dump["sku"],
         "source": dump["source"],
         "uuid": dump.get("uuid"),
         "fingerprint": dump.get("fingerprint"),
         "burn": records,
+        # One entry per single-bit write, in the order burntool must issue them,
+        # with the shape the other tools repo validates (see ffcalc/columnfuses).
+        "column": col_writes,
         "targets": {k: "0x%x" % v for k, v in targets.items()},
         "analysis": {
             "usable_fbp": rep["usable_fbp"], "fb_gib": rep["fb_gib"],

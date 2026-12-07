@@ -6,6 +6,8 @@
 
 > 三道闸缺一不可：`ffcalc verify`（UUID / fingerprint / 回放）、burntool 的离线核验（行占用、old 值、重编码、FF 范围）、烧写现场逐行回读对快照。任何一道不满足即停止，不允许绕过。
 
+> **责任与核查**：本文件与工具都不对结果负责，操作负责人是你自己。每条数值在按本文件执行前请人工与 AI 各核一遍、并与独立来源交叉核对；**硬行（0..221）的记录尤其如此**——一次写入、无回退（§15）。
+
 > **计算核心与存储堆：不要开出厂标为坏的模块。** `*_DEFECTIVE` 是硅片结论、住在出厂硬行，FF 记录改不到；清掉这些 GPC/TPC/PES/FBP 的 disable 位得不到算力与显存，实测会把熔丝宏带进半完成状态——每次上电都停在同一条 `CMD_SENSE`，卡起不来也烧不动，且未必有带内退路（§13）。
 
 ## 1. 熔丝阵列地址空间
@@ -99,6 +101,8 @@ FUSECTRL idle ∧ ¬poisoned ∧ FUSEDEBUG = 0 ∧ CRC_STATUS = 0x55 ∧ EFP_STA
 9. **逐条 `program_row`**：断言已授权 → 目标行读 0 → 锁行校验 → 写 `FUSEWDATA` → `CMD_PROGRAM` → 等 IDLE（≤10 s）→ 回读必须等于记录值。目标行已恰好等于该记录值（上次中断已烧成）时原样跳过，因此中断后重跑同一计划是安全的。
 10. **收尾**：再读一次状态（`CRC_STATUS` 应仍 `0x55`），冷启动，重跑 `scripts/ffscan.sh`：defective 指纹不变（SBFE 位翻为 1 属预期），剩余计划应显著缩短或为空。每轮烧写后旧计划作废。
 
+计划带列熔丝写入（§15）时上面各步各多一半：第 3 步之前先把每条写入静态判完（单 bit、在白名单内、同一行的多条按 `before`/`after` 串成一条链）；第 7 步同时重读那几行，只允许读到快照值或本计划自己路过的中间值，并按卡上读数复算 `gen` 用过的资格守卫；第 9 步变成三个 pass——FF 能力记录、列熔丝写入、身份记录压轴；第 10 步的判据在 §15。
+
 首次执行建议用 `--rows <单行>` 单条试烧（例如 `fbp_disable` 那条），确认 PROGRAM 行为与 CRC 自补之后再上全量。
 
 ## 6. 预演：`burntool swiff`
@@ -162,7 +166,7 @@ FF 记录决定资源集合，运行时寄存器决定本启动的实际状态�
 
 ## 9. 计划包含媒体引擎位（默认在内，`--no-mig` 退出）
 
-chain1 的三个 floorsweep 位段——`blk8[15:11]`（5 × NVDEC）、`blk9[2]`、`blk23[3]`（NVJPG0 + OFA0）——在默认计划里；`--no-mig`（或 `MIG=0`）把它们拿掉，`--mig` 仍可显式写出。烧写动作与其他记录完全相同，§1–§7 规则一条不漏。放在默认里是因为同一轮做比后补便宜：同一批位在同轮里搭车重写块，实测 1 行，事后补烧 3 行，且少付一次开窗口成本（见 §12 与 README「计划范围」）。
+chain1 的三个 floorsweep 位段——`blk8[15:11]`（5 × NVDEC）、`blk9[2]`、`blk23[3]`（NVJPG0 + OFA0）——在默认计划里；`--no-mig`（或 `MIG=0`）把它们拿掉。烧写动作与其他记录完全相同，§1–§7 规则一条不漏。放在默认里是因为同一轮做比后补便宜：同一批位在同轮里搭车重写块，实测 1 行，事后补烧 3 行，且少付一次开窗口成本（见 §12 与 README「计划范围」）。
 
 - **位段归属**：`bit146` 与 `bit371` 与 `{OPT_NVJPG_DISABLE(0x820370), OPT_OFA_DISABLE(0x8202d8)}` 的对应关系尚未分离，因此成对清除。
 - **零缺陷自证**：这三个引擎没有 `*_DEFECTIVE` 寄存器，硬件计算 `STATUS_OPT_* = OPT_DISABLE | OPT_DEFECTIVE`，故 `STATUS_OPT == OPT_DISABLE` 即零缺陷证据。实测：`nvdec_disable/status_nvdec = 0x1f/0x1f`、`nvjpg_disable/status_nvjpg = 0x1/0x1`、`ofa_disable/status_ofa = 0x1/0x1`，SYS_PIPE `0x8203a4/0x820e30` 均为 0 且 `sys_pipe_defective = 0`。计划只有在快照读到这四对字时才会为相应位出行，缺字即跳过并警告；`--set` 不能绕过。
@@ -218,7 +222,7 @@ chain1 的三个 floorsweep 位段——`blk8[15:11]`（5 × NVDEC）、`blk9[2]
 - 硬行侧基线（三张卡）：`*_DEFECTIVE` 的位置用 `defmap` 从快照重算，`fbp_defective` = 行26 bit16..27 唯一解，`pes_defective` = 行34 bit20..行36 bit11 唯一解；三块 die 的"两份不等值"行号完全相同（21 行：18、48–80 偶数、84、86、94），`CRC_STATUS` 同时仍为 `0x55`。`fbpa`/`fbio`/`rop_l2_defective` 是每个 FBP 两位的编码，折算后与 `fbp_defective` 逐位一致（三张卡都是），所以四寄存器一份判断可当快照自检用。
 - 显存容量的两条实测边界：`GPU-b6b9f653…`（8 GB SKU，`fbp_defective = 0x2d`）64 GiB 是硅片限制，FF 记录无从改动；把该行 disable 位清掉后 `STATUS_OPT_FBP` 跟着目标变成 0x1f，但 `PTOP_GFW_BOOT` 读 `0x1`、`gsp_riscv_status` 为 0（GSP-RM 停在 booter 取指），冷启动仍是 64 GiB。**影子读数通过不是容量类计划的成功判据。** 该位段一次完整往返（含宏停在半完成状态与回退）见 §13。
 - 同卡 RIR 由外部工具读出为 rows 0–6 全 `0xffffffff`、row7 `0xffff0923`：16 个槽位全部耗尽，`0x0923` 解出行18 bit8 强制 1，与该卡 row18/row19 仅差 bit8 互为印证。一个硬行位需一条记录 ⇒ 该卡的天花板在本卡上没有可写入口。本仓库不读也不写该宏（切换读多路器要写 `FUSEDEBUG` bit1）。这份证据只覆盖那一块 die，本仓库没有在任何一块 die 上重读过 RIR。
-- `OPT_ECC_EN`（行 6/7 bit28）与 FP64 的 undo 位同处硬行，所以"把 ECC 熔成永久"的入口与 §8 末那条完全相同，也全部堵着。现状已够用：`ECC_CTRL = 0x41`（master + sideband），`nvidia-smi -q -d ECC` 报 Enabled，容量仍是 81920 MiB（侧带 ECC 不占主存），烧熔丝唯一多拿到的是"不依赖主机侧那一步"，代价是一次不能回退的写入。判据也缺：手上没有任何一张熔丝 ECC 开着的卡可对照位序与极性。
+- `OPT_ECC_EN`（行 6/7 bit28）与 FP64 的 undo 位同处硬行，所以"把 ECC 熔成永久"的入口与 §8 末那条完全相同，也全部堵着。现状已够用：`ECC_CTRL = 0x41`（master + sideband），`nvidia-smi -q -d ECC` 报 Enabled，容量仍是 81920 MiB（侧带 ECC 不占主存），烧熔丝唯一多拿到的是"不依赖主机侧那一步"，代价是一次不能回退的写入。判据也缺：手上没有任何一张熔丝 ECC 开着的卡可对照位序与极性。这三枚硬行的带内写入路径已在仓库里实现（`gen --column`，§15），本仓库仍未烧过任何一枚——上面这句"判据也缺"因此仍然成立。
 - 硬行这条路唯一真正缺的是**一份新的 RIR 自由槽读数**，而它本可以做成纯只读实验：`FUSEDEBUG(0x820060)` bit1 是切换读多路器的写操作，置 1 → 读 8 行 → 清 0 → 读回确认宏仍指向主阵列。没做的原因是副作用不是读：bit1 即外部文献的 `RWL`，为 1 时 `FUSEWDATA` 的含义从 FF 记录变成 RIR 记录（§4 判据要求整字为 0 就是这个理由），而 DSOV 的影子名正是 `FUSE_DIS_SW_OVR`——万一这一位连带把 DSOV 推成 1，主机侧整套覆盖当场失效（§10）。冷启动恢复默认，退路是明确的。在此之前 `rir.py` 只做解码。
 - 复核（卡上有负载时）：`FORCE=1 FFROWS=0` 在负载卡上能拿到新的寄存器读数（探针打印完读数后以 `-EAGAIN` 退出、不常驻），但拿不到行读数——快照里的 512 行因此是上次采集的。两卡的 option word 与上次逐字相同（熔丝读数幂等再确认）。`FUSE_DEBUGCTRL` 读 `0x0`：读多路器指向主阵列，快照里的行就是主阵列的行。`FUSE_DEBUGCTRL_PLM` 两块 die 都读 `0x33`（外部 dump 记 `0xff`）：它是写权限侧的影子，不参与任何判据。
 
@@ -284,7 +288,28 @@ STATUS_OPT_TPC_GPCn = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR
 - **为什么在默认范围里**：主机侧那步 `OVR=0xff` 每启动都带一个前提——PCI device id 读到 `0x20C2`/`0x2082`（§10）。带着 CMP 身份的卡今天被它抵消着，所以 `STATUS` 里看不出这一项；可任何没有那一步的启动（没跑解锁程序，或 devId 不在门槛内）都会让第四项从"被抵消"变成"生效"，由它关闭的 SM 只能靠熔丝取回。这与那两条速率记录进来的理由完全相同，也与是否换身份无关；换身份只是让这个后果更早发生。`--skip tpc_reconfig` 是在已知后果下的显式退出选项，计划会就此警告一句。同一份计划里有身份记录时，chain1 的这几条排在它们之前：断链留下的状态是"仍是 CMP 170HX、TPC0 已放开"，而不是"自称 A100、主机侧已不再抵消 RECONFIG"，后者少几颗 SM 却说不清是哪几条没落地。
 - **校验**：`report` 的 `[RECONFIG]` 段打等式、逐 GPC 的四项读数、派生记录、该卡 SM 现状与去掉这一项之后的数；`sim` 重放之后按本卡读数重算每条 `blk24..28` 记录，两种情况 FAIL——清了未归因的位（抄来的记录），或记录改完之后什么也没有得到（行耗在零值上）。烧后冷启动应看到 `tpc_reconfig_gpcN` 读 0；`STATUS` 里那一位在不在取决于本启动的 `OVR`，SM 数的兑现要等不再有 `OVR=0xff` 的那次启动——没跑解锁程序的那次，或解锁程序的门槛按新 devId 不再命中的那次。本台架三块卡都还带着解锁程序，所以这一项的兑现本仓库从未测过。
 
-## 15. 速查
+## 15. 列熔丝（`--column`：硬行的唯一带内写入路径）
+
+> **风险**：出厂 OTP，一个 cell 只 0→1 一次。FF 池的纠错手段（同链追加记录）在硬行不存在；唯一能替换硬行读数的是 RIR，本 SKU 16 槽全满（§12），彩排用的 IFF 也寻不到出厂行（§6）。主机侧 `FEAT_OVR_*`/`ecc_ctrl` 那套每次开机重写，是绕过不是纠正。写下去即最终答案。
+
+三枚位不在 FF 池里，FF 记录够不到，`burntool swiff` 也没有彩排——它们住在 `FUSEADDR` 直接寻址的出厂行 0..221，每枚位要两次 `CMD_PROGRAM`，每次一位，写下去没有反向位，该 SKU 的 RIR 又是 16 槽全满（§12），所以没有"用替换读盖回去"的入口：
+
+| 键 | 熔丝名 | 行/位 | 能带来什么 | 资格前置 |
+|---|---|---|---|---|
+| `fp64` | `OPT_SM_SPEED_SELECT_DP_CONTROL` | 6/7 bit27 | 取消 FP64 的 DP 速率档——§8 烧完 `blk78`/`blk79` 之后唯一还活着的节流位（`ss_dp` 仍 `0x5`、`FEAT_READOUT_1` 只剩 bit6 的那一位） | 同一对的 bit26 必须已烧：那一位是"选择"，它不为 1 时这一位无从 undo |
+| `ecc` | `OPT_ECC_EN` | 6/7 bit28 | DRAM 侧带 ECC（容量不变，仍 81920 MiB） | 同一对的 bit29 (`OPT_ECC_EN_CONTROL`) 必须为 0；(b28,b29)=(0,1) 读出来就是 ECC off，b28 再烧也锁着 |
+| `row-remap` | `OPT_ROW_REMAPPER_EN` | 48/49 bit5 | 硬件行重映射器（每 bank 8 备用行，Xid 63 自愈） | 值本身还要 InfoROM 的 RRL 表才成为 `nvidia-smi` 里的东西（§12 那条 EEN/ECC/RRL 顺序） |
+
+- **一次一位，冗余对逐行派生。** 6/7 与 48/49 各是一对冗余副本，且 48/49 在 `hardrows.COPY_MISMATCH_ROWS` 里（本仓库快照读作 `0x000fdfd6` 与 `0xa62fdfd6`），delta 只从本行自身派生，禁止抄对侧。`FUSEWDATA` 只写 delta：写前回读须为 `before`，写后须为 `before|delta`。多位并进一次写入（教程的 `0x18040000`）被拒——整字写法会把已烧着的单元再要求一遍。
+- **不确定或不值的位不进计划，列为保留**（`report` 的 `[Column fuses]` 段与 `--column` 的报错都列明理由）：`col_opengl`（6/7 bit18，无头卡无可测收益，社区标 Community/Contested 且不推荐）、`col_vgpu`（22/23 bit19，落在 `*_DEFECTIVE` 位段 16..47，`defmap` 里 `tpc_gpc2_defective` 唯一剩下的位置就是 row22 bits11..18）、`col_ttu`（2/3 bit21，收益未验证）、`OPT_ECC_EN_CONTROL`（6/7 bit29，只作前置条件读；写下去熔丝级 ECC 就再也拿不到）、`OPT_OPENGL_EN_CONTROL`（6/7 bit19，同理只读，本卡读作 0）。行 0/1 是控制字，同样禁写。16..47 整段禁写：那是 `*_DEFECTIVE` 位段（`defmap` 定到 row26 的 fbp、row34..36 的 pes，写下去的后果见 §13）。可烧的硬行位社区只列了这 6 枚（3 供 + 3 保留，出处：`cmp170hx-8gb-vfi-tools` 的 `docs/FUSES.md` 与 `ffcheck.COLUMN_ALLOWLIST`）。0..221 其余是控制字、缺陷掩码、身份与出厂数据，没有能力可得。
+- **两道门**：`ffcalc/columnfuses.py` 判"能不能写"（资格 + 白名单 + 成对对称 + delta 自洽），`ffmacro.program_column_row()` 判"怎么写"（窗口已授权、delta 恰一位、行号 0..221、`expect_before` 逐字匹配、回读断言、写前写后各查一次 `armed_problems`）。两张 denial 表故意各自一份，由 `tests/test_columnfuses.py` 对齐。
+- **入口**：`gen --column fp64,ecc,row-remap` 或 `all`（`scan --column` 同键，`ffscan.sh --column=`）。默认计划完全不碰 0..221。拒绝是整体拒绝：一个键不合格就没有计划，快照没带这些行同样如此，而不是出一份更小的计划。
+- **`--rows` 不能拆对**：半对是此后任何一轮都修不上的状态。要么两行一起点名（已在单元里的那条自己跳过），要么把该组从 `--column` 去掉重出计划。同一行多条按 `before`/`after` 串链，中断后重跑同一计划安全。
+- **顺序**：FF 能力记录 → column 写入 → DEVID 压轴（只在计划真有 column 段时延后身份）。column 出错被中止时卡必须仍答 `0x20C2`/`0x2082`，那是主机侧解锁器的门槛；身份先烧掉，这条杠杆就没了。
+- **判据（冷启动、不跑解锁程序）**：`ss_dp == 0x0` 且 `feat_readout_1 & 0x40 == 0x0`（fp64）；`opt_ecc_en == 0x1` 且 `ecc_ctrl == 0x41`（ecc）；`nvidia-smi -q -d ECC` 的 `Remapped Rows` 脱离 `N/A`（row-remap——仍是 `N/A` 缺的是 RRL 表，不是熔丝）。解锁程序在跑时这些读数是主机侧写的，不证明熔丝。`burntool burn` 结尾与计划文件都打印这几条。
+- **状态**：本仓库三枚都未烧过。五份快照起点一致——6/7 全 `0x86500003`（b26=1、b27/b28/b29=0）、48/49 为 `0x000fdfd6`/`0xa62fdfd6`（b5=0）——六条写入资格全部通过。ECC 与重映射的外部佐证出自他家硅片；本仓库没有一张熔丝 ECC 开着的卡，位序与极性无从对照（§12）。
+
+## 16. 速查
 
 | 症状 | 原因 | 处置 |
 |---|---|---|
@@ -297,10 +322,13 @@ STATUS_OPT_TPC_GPCn = DISABLE | DEFECTIVE | CTRL_OPT | (RECONFIG & ~RECONFIG_OVR
 | 影子读数与计划一致，但显存没变、GSP-RM 起不来（`PTOP_GFW_BOOT=0x1`、`gsp_riscv_status=0`） | 目标值清掉了 `*_DEFECTIVE` 置位的块：`STATUS_OPT_*` 跟的是 `OPT_DISABLE`，硬行位 FF 记录够不到 | 不是烧写失败也不是可救状态：`defmap` / `report` 的 `[Hard rows]` 段核对天花板；`gen` 默认拒绝该目标（`--allow-hard-floor` 才放行）。实测发生在 8 GB SKU 卡（`fbp_disable == fbp_defective == 0x2d`），完整往返见 §13 |
 | `CMD_SENSE` 不返回 IDLE：`FUSECTRL` 由 IDLE 变 `0`，或 `0xBADF510E`，同时 `EFP_STATUS` 由 0 变 1 | FF 内容宣告的几何包含 defective 堆，宏的 sense/latch 在该步走不完；vBIOS 档位只决定这一次恰好能不能过（§13） | 彻底断电；带内没有稳定退路——本卡靠恰好可用的低一档 vBIOS 才恢复窗口，没有可通过的档位时只剩离线刷 SPI。该状态下不得重试 `CMD_PROGRAM`，也不要把纯读判据 OPEN 当成窗口可用 |
 | `report` 报 `CROSS-CHECK FAILS` | 快照的四个 `*_defective` 折算后互不相等，或四个 `*_disable` 折算后互不相等（三块实测 die 两组都等值，且都是每个 FBP 两位的编码；`samples/blog_card_example.json` 的 `rop_l2` 带半对，就是不等的例子）；四个 disable 词没读全时改为打印"未自检"，未自检不等于通过 | 容量按 `fbp_defective` 读；disable 组不等说明这张卡正处在实验中途或快照混了两张卡的读数，此时 `gen` 只拒绝由本轮烧写新造成的不一致 |
-| 默认计划里没有 NVJPG/OFA 位 | 快照缺 `OPT_*`/`STATUS_OPT_*` 对，或给了 `--no-mig` | 用当前采集表重跑 `ffscan.sh`；`--set` 不能绕过缺字，`--mig` 只解决 `--no-mig` |
+| 默认计划里没有 NVJPG/OFA 位 | 快照缺 `OPT_*`/`STATUS_OPT_*` 对，或给了 `--no-mig` | 用当前采集表重跑 `ffscan.sh`；`--set` 不能绕过缺字 |
 | 计划说 RECONFIG 那一族"未读"（`tpc_reconfig_gpc0..7` never read） | 快照早于这一族进读表（2026-12-03 之前采的），或该次读取落到 BAR0 未实现处（`0xBADFxxxx`） | 重跑 `scripts/ffscan.sh` 再出计划；确定这一轮不烧这几行就 `--skip tpc_reconfig`，见 §14 |
 | 烧完 RECONFIG 记录、冷启动后 `nvidia-smi` 的 SM 数没变 | 本启动的 `OVR` 又被解锁程序写成 `0xff`，这一项整个被抵消（§14） | 是预期而非烧写失败：按计划的 `[RECONFIG]` 段那对 SM 现状/after 核对，兑现要等没有那一步的启动；`FF` 层回读 `tpc_reconfig_gpcN` 读 0 即为已落地 |
 | 换完身份 SM 比熔丝上限少几颗，`report` 的 `[RECONFIG]` 段点名一位 `STATUS` 里的 disable 没有归属 | chain1 `blk24..28` 的 fused RECONFIG 位不再被 `SM_RECONFIG_OVR` 抵消（§14），或那几位属于 `0x820838` 那一族（§12，无 FF 入口） | `report` 读派生记录与 SM 现状/after 两个数，`gen` 默认就按卡带上这几条 |
+| `gen --column` 整份计划 `REFUSED` | 被请求的那一枚位不合格：`fp64` 要求同对 bit26 已烧、`ecc` 要求同对 bit29 为 0、成对两行对该位必须一致，或快照根本没带 0..221 行 | 不是"少一个键"而是"换一份快照"：`report` 的 `[Column fuses]` 段给该卡这四行的读数与逐条理由；缺行按 §1 用 `mergeff` 补齐 512 行再重出计划 |
+| 烧完 `--column ecc`，冷启动 `nvidia-smi` 仍报 ECC `N/A`、`Remapped Rows` 仍 `N/A` | 这两枚是必要条件不是充分条件：DRAM 侧 ECC 与行重映射还要 devid 改写 + 签名 A100 80GB PCIe vBIOS + InfoROM 的 EEN/ECC/RRL graft（§12 那条顺序） | 熔丝本身用不带解锁程序那次启动的 `opt_ecc_en == 0x1` 判定；`N/A` 说的是缺 RRL 表，不是这枚位没烧上，不得补烧 |
+| 烧完 `--column fp64`，`ss_dp` 仍非 0 | 那次启动在跑解锁程序——它把 `ss_dp` 覆盖成 0 与熔丝无关，或者 `blk78`/`blk79` 两条速率记录还没落地（§8） | 判据必须是不跑解锁程序的冷启动：`ss_dp == 0x0` 且 `feat_readout_1 & 0x40 == 0x0`；`burntool burn` 结尾与计划文件都打印这几条 |
 | 烧完某个 `STATUS_OPT_*` 仍非 0 | 该单元物理缺陷 | 非烧写失败，不得补烧 |
 | 开/关 MIG 后显存显示 8192 MiB、slice 缩成 `1g.1gb` | 驱动内 FLR 恢复出厂几何 | 重启，让解锁程序先恢复几何 |
 | 烧完 devid 后卡不 POST | 熔丝为 A100、SPI 内为 CMP ROM | 刷 A100 80GB PCIe vBIOS；已挂死则 CH341A 离线刷 SPI |

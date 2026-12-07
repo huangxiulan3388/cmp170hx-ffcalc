@@ -323,6 +323,117 @@ def program_row(rd, wr, row, record, sleep=time.sleep, clock=time.monotonic):
     return got
 
 
+#: Factory rows: what :func:`program_column_row` may address, and what
+#: :func:`program_row` refuses. The two denial sets are deliberately duplicated
+#: from :mod:`ffcalc.columnfuses`: the planner refusing and the writer refusing
+#: are two chances to stop a dead-card write, and tests keep them identical.
+COLUMN_ROW_MIN = 0
+COLUMN_ROW_MAX = FF_ROW_MIN - 1               # 221
+DENY_COLUMN_ROWS = frozenset((0, 1)) | frozenset(range(16, 48))
+DENY_COLUMN_ROW_BITS = frozenset(((6, 29), (7, 29)))
+
+
+def program_column_row(rd, wr, row, delta, expect_before=None,
+                       sleep=time.sleep, clock=time.monotonic):
+    """Burn one single-bit delta into a factory (column) row, 0..221.
+
+    The irreversible verb, and the only route to the bits outside the FF pool:
+    :mod:`ffcalc.columnfuses` decides *whether*, this guarantees *how*.
+
+    ``delta`` is a power of two and goes to ``FUSEWDATA`` by itself, never as
+    ``before|delta``: an already-burnt cell would be asked for again.
+
+    ``expect_before`` is the snapshot's value for this row, re-read from the card:
+    rows 48/49 do not hold the same word here, so one half of a pair may not be
+    copied onto the other.
+
+    Raises :class:`FuseControllerError` without programming on: a row outside
+    0..221, a control or defect-mask row, ``OPT_ECC_EN_CONTROL``, a multi-bit delta,
+    an unarmed window, a row that does not read as expected, or a readback that is
+    not ``before|delta``. The ``FUSEDEBUG == 0`` half of the armed check is what
+    makes this a column write: with bit 1 (RWL) set the same sequence decodes as an
+    RIR record.
+    """
+    if isinstance(row, bool) or not isinstance(row, int):
+        raise FuseControllerError("column row %r is not an int" % (row,))
+    if not COLUMN_ROW_MIN <= row <= COLUMN_ROW_MAX:
+        raise FuseControllerError(
+            "refusing to program row %d: outside the factory rows %d-%d "
+            "(rows %d-%d are the FF pool, where whole records go through "
+            "program_row, and rows %d-%d are the IFF window)"
+            % (row, COLUMN_ROW_MIN, COLUMN_ROW_MAX, FF_ROW_MIN, FF_ROW_MAX,
+               IFF_ROW_MIN, IFF_ROW_MAX))
+    if row in DENY_COLUMN_ROWS:
+        raise FuseControllerError(
+            "refusing to program column row %d: %s. Rows 0/1 are the control "
+            "words and 16..47 carry the *_DEFECTIVE masks -- see `ffcalc defmap` "
+            "for where this repo has located them"
+            % (row, "a control row" if row in (0, 1) else "a defect-mask row"))
+    if isinstance(delta, bool) or not isinstance(delta, int) or delta <= 0 \
+            or delta > 0xFFFFFFFF:
+        raise FuseControllerError("column row %d: invalid delta %r"
+                                  % (row, delta))
+    if delta & (delta - 1):
+        raise FuseControllerError(
+            "column row %d: delta 0x%08x is not a single bit (1 << n): one "
+            "CMD_PROGRAM must move one cell, so a half-completed write "
+            "cannot leave a redundancy pair disagreeing" % (row, delta))
+    bit = delta.bit_length() - 1
+    if (row, bit) in DENY_COLUMN_ROW_BITS:
+        raise FuseControllerError(
+            "column row %d bit %d is OPT_ECC_EN_CONTROL: setting it locks ECC off "
+            "for good, no plan of this tool's asks for it, and it is not "
+            "something to probe" % (row, bit))
+    if expect_before is not None and (expect_before & delta):
+        raise FuseControllerError(
+            "column row %d: the plan's own before-value 0x%08x already has delta "
+            "0x%08x set, so this entry was derived wrong rather than stale"
+            % (row, expect_before, delta))
+    problems = armed_problems(rd, wr)
+    if problems:
+        raise FuseControllerError("not armed before column row %d: %s"
+                                  % (row, "; ".join(problems)))
+    current = read_row(rd, wr, row, sleep, clock)
+    if expect_before is not None:
+        if current == ((expect_before | delta) & 0xFFFFFFFF):
+            # re-running an interrupted plan: this entry is already in the cells.
+            # Whole-word compare, so a row that picked up something else since the
+            # snapshot is not waved through.
+            return current
+        if current != expect_before:
+            raise FuseControllerError(
+                "column row %d reads 0x%08x, the plan said 0x%08x: refusing to "
+                "program an irreversible bit off a value the card does not agree to "
+                "(re-capture the snapshot and regenerate)"
+                % (row, current, expect_before))
+    elif current & delta:
+        return current
+    wr(FUSEADDR, row)
+    if rd(FUSEADDR) != row:
+        raise FuseControllerError("FUSEADDR did not latch column row %d" % row)
+    wr(FUSEWDATA, delta)
+    wr(FUSECTRL, CMD_PROGRAM)
+    if not wait_idle(rd, sleep, clock, PROGRAM_TIMEOUT_S):
+        raise FuseControllerError(
+            "CMD_PROGRAM timeout at column row %d (FUSECTRL=0x%08x): treat the "
+            "card as suspect -- stop all BAR0 reads, cold-boot, re-sense, and "
+            "read this row before burning anything else"
+            % (row, rd(FUSECTRL)))
+    want = (current | delta) & 0xFFFFFFFF
+    got = read_row(rd, wr, row, sleep, clock)
+    if got != want:
+        raise FuseControllerError(
+            "column row %d verify mismatch: burned delta 0x%08x into 0x%08x, "
+            "want 0x%08x, reads 0x%08x -- stop, this is not a retry"
+            % (row, delta, current, want, got))
+    problems = armed_problems(rd, wr)
+    if problems:
+        raise FuseControllerError(
+            "window closed after column row %d: %s (the row itself verified ok; "
+            "do not continue with the rest of a plan)" % (row, "; ".join(problems)))
+    return got
+
+
 def iff_window(rd):
     """(first, last) row of the IFF window, decoded from the card's own word.
 

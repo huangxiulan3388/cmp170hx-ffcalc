@@ -1,4 +1,4 @@
-from . import ffrecord, ffrows, hardrows, reconfig
+from . import columnfuses, ffrecord, ffrows, hardrows, reconfig
 from .analyze import free_ff_rows, replay_blocks, used_ff_rows
 from .optionmap import (BY_KEY, FIELDS, FF_ROW_MAX, FF_ROW_MIN,
                         RECONFIG_BLOCKS, decode_field)
@@ -19,7 +19,8 @@ def simulate(dump, plan_obj):
             "and old values cannot be verified -- how to fix: %s"
             % (state, len(missing), ffrows.N_FF_ROWS, ffrows.GUIDANCE))
         return {"table": [], "errors": errors, "warnings": warnings,
-                "pending": [], "reconfig": None, "ff_rows_used_after": None}
+                "pending": [], "reconfig": None, "column": None,
+                "ff_rows_used_after": None}
     base = {c: dict(b) for c, b in replay_blocks(dump).items()}
     after = {c: dict(b) for c, b in base.items()}
     used = set(used_ff_rows(dump))
@@ -51,6 +52,69 @@ def simulate(dump, plan_obj):
     merged = dict(dump["ff_rows"])
     for rec in plan_obj["burn"]:
         merged[rec["row"]] = int(rec["record"], 0)
+
+    # ---- the column half: one-bit deltas in the factory rows ------------------
+    # Replayed like the FF records, because a plan file is data and not an
+    # authority: every entry is re-checked against this table's allowlist, and the
+    # before/after chain has to close against both the snapshot and the previous
+    # entry.
+    col_writes = list(plan_obj.get("column") or ())
+    col_state = {}
+    for num, w in enumerate(col_writes, 1):
+        row = w.get("row")
+        errs = columnfuses.static_problems(w)
+        if errs:
+            errors.extend("column write %d (row %s): %s" % (num, row, m)
+                          for m in errs)
+            continue
+        if row not in col_state:
+            have = (dump.get("ff_rows") or {}).get(row)
+            if have is None:
+                errors.append(
+                    "column write %d (row %d): this snapshot does not carry that "
+                    "factory row, so its before-value cannot be checked -- "
+                    "re-capture all 512 rows and merge them (ffcalc mergeff)"
+                    % (num, row))
+                continue
+            col_state[row] = have
+        if col_state[row] != w["before"]:
+            chained = any(o.get("row") == row for o in col_writes[:num - 1])
+            errors.append(
+                "column write %d (row %d): planned before 0x%08x, but %s 0x%08x "
+                "-- the row is not what this plan was derived from (a stale "
+                "snapshot, or entries reordered or copied from another card)"
+                % (num, row, w["before"],
+                   "this plan's own previous write left" if chained
+                   else "this snapshot reads",
+                   col_state[row]))
+            continue
+        col_state[row] = w["after"]
+    # one half of a redundancy pair is the state the eligibility gate refuses to
+    # write into and no later round can repair, so both directions are checked: the
+    # pair this plan never writes to, and the pair it writes to and still leaves
+    # without the bit.
+    written = {}
+    for w in col_writes:
+        written.setdefault(w.get("group"), set()).add(w.get("row"))
+    final = dict(dump.get("ff_rows") or {})
+    final.update(col_state)
+    for group, bit, left in columnfuses.pairs_left_asymmetric(written, final):
+        errors.append(
+            "%s: this plan writes %s but leaves rows %s without bit %d, so the "
+            "pair ends asymmetric -- the state the planner refuses to write into "
+            "and the state no later round can repair, because the eligibility gate "
+            "cannot tell your half-written pair from somebody else's. Burn both "
+            "rows of the pair in the same window"
+            % (group, " and ".join(str(r) for r in sorted(written[group])) or
+               "nothing yet", " and ".join(str(r) for r in left), bit))
+    if col_writes:
+        warnings.append(
+            "%d column write(s) in this plan (factory rows %s): irreversible, and "
+            "unlike the FF records above they have no rehearsal -- `burntool swiff` "
+            "covers the FF pool only, so nothing here can be tried and undone"
+            % (len(col_writes),
+               ", ".join(str(r) for r in sorted(set(w.get("row")
+                                                    for w in col_writes)))))
 
     # A RECONFIG record is the one kind of record in a burn file whose value is not
     # a target somebody chose but a claim about this card's silicon, so it is
@@ -152,4 +216,10 @@ def simulate(dump, plan_obj):
     return {"table": table, "errors": errors, "warnings": warnings,
             "pending": pending,
             "reconfig": reconfig_section,
+            # what the column half leaves in the factory rows, for `cli sim`
+            "column": {"writes": len(col_writes),
+                       "groups": sorted(set(w.get("group") for w in col_writes),
+                                        key=lambda g: columnfuses.ALL_KEYS.index(g)
+                                        if g in columnfuses.BY_TARGET_KEY else 0),
+                       "rows_after": dict(col_state)} if col_writes else None,
             "ff_rows_used_after": len(used) + len(plan_obj["burn"])}

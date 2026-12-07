@@ -1,4 +1,4 @@
-from . import ffrecord, ffrows, hardrows, reconfig, rir
+from . import columnfuses, ffrecord, ffrows, hardrows, reconfig, rir
 from .dump import int_value as _fuse_value
 from .optionmap import (BY_KEY, ENGINES, FIELDS, FF_ROW_MAX, FF_ROW_MIN,
                         RECONFIG_KEYS, TOTAL_FBP, TOTAL_GPC, TPC_PER_GPC,
@@ -664,5 +664,8 @@ def analyze(dump, overrides=None, mig_keys=(), reconfig_keys=(), rc=None):
         "media": media,
         "runtime": runtime,
         "hard": hard,
+        # the factory-row enable bits an FF record cannot reach; `report` prints
+        # these whether or not the plan asks for them
+        "column": columnfuses.evaluate(dump),
         "warnings": warnings,
     }

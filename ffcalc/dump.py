@@ -256,13 +256,26 @@ def _load_raw(path, hint="re-capture the card"):
 
 
 def load_plan(path):
-    """Read a burn plan file, refusing anything that is not one. Lives next
-    to load_dump because a plan is the other file a burn decision is made
-    from, and it gets the same treatment."""
+    """Read a burn plan file, refusing anything that is not one.
+
+    The `column` entries are normalized here because the file is data somebody
+    hand-edits before typing YES: `0x...` is hex and a bare number is decimal, the
+    one grammar this repository uses for a fuse value (:func:`int_value`). The
+    numbers `gen` writes itself are plain ints, so this is a no-op on its own files.
+    """
     raw = _load_raw(path, hint="regenerate it with ffcalc gen")
     if not isinstance(raw.get("burn"), list):
         raise BadPlan("%s: not a burn plan (no 'burn' list); regenerate it "
                       "with ffcalc gen" % path)
+    for num, entry in enumerate(raw.get("column") or (), 1):
+        if not isinstance(entry, dict):
+            raise BadPlan("%s: column write %d is %s, not an object; regenerate "
+                          "the plan with ffcalc gen"
+                          % (path, num, type(entry).__name__))
+        for field in ("row", "bit", "delta_mask", "before", "after"):
+            if field in entry:
+                where = "%s: column write %d (%s)" % (path, num, field)
+                entry[field] = int_value(entry[field], where)
     return raw
 
 
